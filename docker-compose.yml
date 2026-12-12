@@ -1,0 +1,16 @@
+services:
+  web-chat:
+    build: .
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      JWT_SECRET: ${JWT_SECRET:-dev-local-change-me-in-production}
+      DATABASE_URL: sqlite:///data/chat.db?mode=rwc
+      PORT: 3000
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - chat_data:/data
+    restart: unless-stopped
+
+volumes:
+  chat_data:

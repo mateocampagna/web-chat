@@ -1,47 +1,68 @@
 use axum::{
-    extract::{State, ws::{Message, WebSocket, WebSocketUpgrade}},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Query, State,
+    },
+    http::{header::CONTENT_TYPE, StatusCode},
     response::{Html, IntoResponse, Response},
-    http::header::CONTENT_TYPE,
-    Json, http::StatusCode
+    Json,
 };
+use bcrypt::{hash, verify, DEFAULT_COST};
+use chrono::{Duration, Utc};
 use futures::{sink::SinkExt, stream::StreamExt};
+use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
-use serde::{Deserialize, Serialize};
-use bcrypt::{hash, verify, DEFAULT_COST};
-use crate::state::AppState; 
-use jsonwebtoken::{encode, decode, Header, EncodingKey, DecodingKey, Validation};
-use chrono::{Utc, Duration};
-use axum::extract::Query;
-use tracing::{info, warn, error};
+use tracing::{error, warn};
 
-// constantes 
+use crate::state::AppState;
+
+// Constants
 const HISTORY_LIMIT: i64 = 100;
 const JWT_EXPIRATION_HOURS: i64 = 24;
 const MAX_MESSAGE_LENGTH: usize = 4096;
+const MAX_USERNAME_LENGTH: usize = 32;
 const USER_COLOR_COUNT: u32 = 8;
 
-// handlers archivos estaticos 
+/// Computes a deterministic CSS color class from a username.
+pub fn compute_user_color(username: &str) -> String {
+    let color_num = username
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_add(b as u32))
+        % USER_COLOR_COUNT
+        + 1;
+    format!("user-color-{color_num}")
+}
+
+// Health check
+pub async fn health_handler() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!({ "status": "ok" })))
+}
+
+// Static assets
 pub async fn html_handler() -> Html<&'static str> {
     Html(include_str!("../index.html"))
 }
 
 pub async fn css_handler() -> impl IntoResponse {
-    let style = include_str!("../style.css");
-    ([(CONTENT_TYPE, "text/css")], style)
+    ([(CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../style.css"))
 }
 
-pub async fn js_handler() -> &'static str {
-    include_str!("../client.js")
+pub async fn js_handler() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        include_str!("../client.js"),
+    )
 }
 
 pub async fn chat_html_handler() -> Html<&'static str> {
     Html(include_str!("../chat.html"))
 }
 
-// WebSocket 
+// WebSocket
 pub async fn ws_handler(
-    ws: WebSocketUpgrade, 
+    ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Query(query): Query<WsQuery>,
 ) -> Result<Response, StatusCode> {
@@ -55,9 +76,9 @@ pub async fn ws_handler(
         Ok(data) => {
             let verified_username = data.claims.sub;
             Ok(ws.on_upgrade(move |socket| socket_handle(socket, state, verified_username)))
-        },
+        }
         Err(_) => {
-            warn!("Intento de conexión no autorizada al WebSocket.");
+            warn!("Unauthorized WebSocket connection attempt");
             Err(StatusCode::UNAUTHORIZED)
         }
     }
@@ -65,67 +86,72 @@ pub async fn ws_handler(
 
 async fn socket_handle(socket: WebSocket, state: AppState, verified_username: String) {
     let (mut sender, mut receiver) = socket.split();
+    let user_color = compute_user_color(&verified_username);
 
-    // Calcular color deterministicamente del username 
-    let color_num = verified_username
-        .bytes()
-        .fold(0u32, |acc, b| acc + b as u32) % USER_COLOR_COUNT + 1;
-    let user_color = format!("user-color-{}", color_num);
-
-    // 1. Cargar historial
+    // 1. Load recent message history
     match sqlx::query(
         "SELECT name, msg, color, strftime('%H:%M', datetime(created_at, 'localtime')) as time \
-         FROM messages ORDER BY id DESC LIMIT ?"
+         FROM messages ORDER BY id DESC LIMIT ?",
     )
-        .bind(HISTORY_LIMIT)
-        .fetch_all(&state.db)
-        .await 
+    .bind(HISTORY_LIMIT)
+    .fetch_all(&state.db)
+    .await
     {
         Ok(history) => {
             for row in history.into_iter().rev() {
                 let name: String = row.get("name");
                 let msg: String = row.get("msg");
                 let time: String = row.try_get("time").unwrap_or_default();
-                let color: String = row.try_get("color").unwrap_or_else(|_| "user-color-1".to_string());
+                let color: String = row
+                    .try_get("color")
+                    .unwrap_or_else(|_| "user-color-1".to_string());
 
                 let msg_json = json!({ "name": name, "msg": msg, "time": time, "color": color });
-                let _ = sender.send(Message::Text(msg_json.to_string().into())).await;
+                if sender
+                    .send(Message::Text(msg_json.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
         }
-        Err(e) => error!(error = %e, "Error al leer el historial"),
+        Err(e) => error!(error = %e, "Failed to load message history"),
     }
 
     let mut rx = state.tx.subscribe();
 
-    // 2. Loop de mensajes
+    // 2. Real-time message loop
     loop {
         tokio::select! {
             Some(Ok(msg)) = receiver.next() => {
                 if let Ok(msg_text) = msg.to_text() {
-
-                    // Limitar tamaño de mensajes
                     if msg_text.len() > MAX_MESSAGE_LENGTH {
                         continue;
                     }
 
                     if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(msg_text) {
-                        // Forzar identidad y color server-side, ignorar lo que mande el cliente
+                        // Enforce identity and color strictly server-side
                         parsed["name"] = json!(verified_username);
                         parsed["color"] = json!(user_color);
 
-                        // Guardar en DB con identidad y color reales
                         if let Some(text) = parsed["msg"].as_str() {
-                            let _ = sqlx::query(
+                            if text.trim().is_empty() {
+                                continue;
+                            }
+                            if let Err(e) = sqlx::query(
                                 "INSERT INTO messages (name, msg, color) VALUES (?, ?, ?)"
                             )
                                 .bind(&verified_username)
                                 .bind(text)
                                 .bind(&user_color)
                                 .execute(&state.db)
-                                .await;
+                                .await
+                            {
+                                error!(error = %e, "Failed to persist message");
+                            }
+                            let _ = state.tx.send(parsed.to_string());
                         }
-
-                        let _ = state.tx.send(parsed.to_string());
                     }
                 }
             }
@@ -137,7 +163,7 @@ async fn socket_handle(socket: WebSocket, state: AppState, verified_username: St
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(username = %verified_username, skipped = n, "Receptor lageado");
+                        warn!(username = %verified_username, skipped = n, "Broadcast receiver lagged");
                     }
                     Err(_) => break,
                 }
@@ -147,7 +173,7 @@ async fn socket_handle(socket: WebSocket, state: AppState, verified_username: St
     }
 }
 
-// Types 
+// Types
 #[derive(Deserialize)]
 pub struct AuthPayload {
     pub username: String,
@@ -159,7 +185,7 @@ pub struct WsQuery {
     pub token: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct AuthResponse {
     pub message: String,
     pub token: Option<String>,
@@ -171,17 +197,35 @@ struct Claims {
     exp: usize,
 }
 
-// Auth 
+// Auth
 pub async fn register_handler(
     State(state): State<AppState>,
     Json(payload): Json<AuthPayload>,
 ) -> Result<(StatusCode, Json<AuthResponse>), (StatusCode, Json<AuthResponse>)> {
     let username_normalized = payload.username.trim().to_lowercase();
 
-    let hashed_password = hash(&payload.password, DEFAULT_COST).map_err(|_| (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(AuthResponse { message: "Error interno al cifrar la contraseña".into(), token: None })
-    ))?;
+    if username_normalized.is_empty()
+        || username_normalized.len() > MAX_USERNAME_LENGTH
+        || payload.password.trim().is_empty()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(AuthResponse {
+                message: "Invalid username or password".into(),
+                token: None,
+            }),
+        ));
+    }
+
+    let hashed_password = hash(&payload.password, DEFAULT_COST).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(AuthResponse {
+                message: "Internal error hashing password".into(),
+                token: None,
+            }),
+        )
+    })?;
 
     let result = sqlx::query("INSERT INTO users (username, password_hash) VALUES (?, ?)")
         .bind(&username_normalized)
@@ -192,11 +236,17 @@ pub async fn register_handler(
     match result {
         Ok(_) => Ok((
             StatusCode::CREATED,
-            Json(AuthResponse { message: "Usuario creado con éxito".into(), token: None })
+            Json(AuthResponse {
+                message: "User registered successfully".into(),
+                token: None,
+            }),
         )),
         Err(_) => Err((
             StatusCode::CONFLICT,
-            Json(AuthResponse { message: "El usuario ya existe".into(), token: None })
+            Json(AuthResponse {
+                message: "Username already exists".into(),
+                token: None,
+            }),
         )),
     }
 }
@@ -211,10 +261,15 @@ pub async fn login_handler(
         .bind(&username_normalized)
         .fetch_optional(&state.db)
         .await
-        .map_err(|_| (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(AuthResponse { message: "Error en DB".into(), token: None })
-        ))?;
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(AuthResponse {
+                    message: "Database error".into(),
+                    token: None,
+                }),
+            )
+        })?;
 
     if let Some(row) = user_row {
         let stored_hash: String = row.get("password_hash");
@@ -223,32 +278,44 @@ pub async fn login_handler(
         if is_valid {
             let expiration = Utc::now()
                 .checked_add_signed(Duration::hours(JWT_EXPIRATION_HOURS))
-                .expect("Timestamp válido")
+                .expect("Valid timestamp")
                 .timestamp() as usize;
 
             let claims = Claims {
-                sub: username_normalized.clone(),
+                sub: username_normalized,
                 exp: expiration,
             };
 
             let token = encode(
                 &Header::default(),
                 &claims,
-                &EncodingKey::from_secret(state.jwt_secret.as_bytes())
-            ).unwrap();
+                &EncodingKey::from_secret(state.jwt_secret.as_bytes()),
+            )
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(AuthResponse {
+                        message: "Failed to generate token".into(),
+                        token: None,
+                    }),
+                )
+            })?;
 
             return Ok((
                 StatusCode::OK,
-                Json(AuthResponse { 
-                    message: "Login exitoso".into(),
-                    token: Some(token)
-                })
+                Json(AuthResponse {
+                    message: "Login successful".into(),
+                    token: Some(token),
+                }),
             ));
         }
     }
 
     Err((
         StatusCode::UNAUTHORIZED,
-        Json(AuthResponse { message: "Credenciales inválidas".into(), token: None })
+        Json(AuthResponse {
+            message: "Invalid credentials".into(),
+            token: None,
+        }),
     ))
 }

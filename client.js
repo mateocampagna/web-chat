@@ -150,8 +150,9 @@ function iniciarChat(usuario) {
         }
 
         const messageContent = parseMarkdown(data.msg);
-        const colorClass = data.color || 'user-color-1';
-        li.innerHTML = `<span class="timestamp">[${timeString}]</span> <strong class="${colorClass}">${data.name}:</strong> <div class="md-content">${messageContent}</div>`;
+        const safeName = escapeHtml(data.name);
+        const colorClass = /^user-color-[1-8]$/.test(data.color) ? data.color : 'user-color-1';
+        li.innerHTML = `<span class="timestamp">[${escapeHtml(timeString)}]</span> <strong class="${colorClass}">${safeName}:</strong> <div class="md-content">${messageContent}</div>`;
         chatList.appendChild(li);
         chatList.scrollTop = chatList.scrollHeight;
     };
