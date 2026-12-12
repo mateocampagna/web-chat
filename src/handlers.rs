@@ -11,7 +11,7 @@ use axum::{
     Json,
 };
 use bcrypt::{hash, verify, DEFAULT_COST};
-use chrono::{Duration, Local, Utc};
+use chrono::{Duration, Utc};
 use futures::{sink::SinkExt, stream::StreamExt};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -207,7 +207,7 @@ async fn socket_handle(socket: WebSocket, state: AppState, verified_username: St
 
     // 1. Load latest history (up to state.history_limit, default 500)
     match sqlx::query(
-        "SELECT name, msg, color, strftime('%H:%M', datetime(created_at, 'localtime')) as time \
+        "SELECT name, msg, color, strftime('%Y-%m-%dT%H:%M:%SZ', created_at) as time \
          FROM messages ORDER BY id DESC LIMIT ?",
     )
     .bind(state.history_limit)
@@ -276,11 +276,11 @@ async fn socket_handle(socket: WebSocket, state: AppState, verified_username: St
                                 continue;
                             }
 
-                            // Enforce type, identity, color, and server timestamp strictly server-side
+                            // Enforce type, identity, color, and UTC ISO timestamp strictly server-side
                             parsed["type"] = json!("message");
                             parsed["name"] = json!(verified_username);
                             parsed["color"] = json!(user_color);
-                            parsed["time"] = json!(Local::now().format("%H:%M").to_string());
+                            parsed["time"] = json!(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
 
                             match sqlx::query(
                                 "INSERT INTO messages (name, msg, color) VALUES (?, ?, ?)"

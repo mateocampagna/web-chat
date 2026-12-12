@@ -472,7 +472,7 @@ async fn rate_limiter_isolates_forwarded_ips_behind_proxy() {
     let addr = spawn_test_server(true).await;
 
     let mut got_429 = false;
-    for _ in 0..8 {
+    for _ in 0..13 {
         let (status, _, _) = http_request_with_headers(
             addr,
             "POST",

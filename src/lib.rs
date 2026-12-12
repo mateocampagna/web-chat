@@ -90,8 +90,8 @@ pub fn build_app(app_state: AppState, enable_rate_limit: bool) -> Router {
         let governor_conf = Arc::new(
             GovernorConfigBuilder::default()
                 .key_extractor(SmartIpKeyExtractor)
-                .per_second(30)
-                .burst_size(5)
+                .per_second(6)
+                .burst_size(10)
                 .finish()
                 .expect("Invalid rate limiter configuration"),
         );

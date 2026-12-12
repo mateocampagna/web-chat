@@ -3,10 +3,17 @@ FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /app
 
+# Cache dependencies separately so source/UI edits rebuild in seconds
 COPY Cargo.toml Cargo.lock ./
+RUN mkdir src \
+    && echo "pub fn _dummy() {}" > src/lib.rs \
+    && echo "fn main() {}" > src/main.rs \
+    && cargo build --release --locked \
+    && rm -rf src target/release/deps/web_chat* target/release/web-chat*
+
+# Copy real application sources and compile only the app crate
 COPY src ./src
 COPY index.html chat.html style.css client.js ./
-
 RUN cargo build --release --locked
 
 # Runtime stage

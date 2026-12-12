@@ -39,6 +39,13 @@ if (path === "/" || path === "/index.html") {
             });
 
             const textData = await response.text();
+            if (response.status === 429) {
+                errorMsg.style.color = "#ff8478";
+                errorMsg.style.borderColor = "#ff8478";
+                showError(`[RATE LIMIT] ${textData || "Too many attempts. Please wait a few seconds."}`);
+                return;
+            }
+
             let data;
             try {
                 data = JSON.parse(textData);
@@ -197,8 +204,7 @@ function iniciarChat(usuario) {
         if (typeof data.msg !== "string") return;
 
         const li = document.createElement("li");
-        const timeString =
-            data.time || new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        const timeString = formatTimestamp(data.time);
 
         if (data.name === usuario) {
             li.classList.add("own-message");
@@ -252,6 +258,16 @@ function parseMarkdown(text) {
         .replace(/\*(.*?)\*/g, "<em>$1</em>")
         .replace(/`(.*?)`/g, "<code>$1</code>")
         .replace(/\n/g, "<br>");
+}
+
+function formatTimestamp(rawTime) {
+    if (typeof rawTime === "string" && rawTime.includes("T")) {
+        const parsed = new Date(rawTime);
+        if (!Number.isNaN(parsed.getTime())) {
+            return parsed.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        }
+    }
+    return rawTime || new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 function escapeHtml(text) {
