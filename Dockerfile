@@ -3,18 +3,23 @@ FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /app
 
-# Cache dependencies separately so source/UI edits rebuild in seconds
+# Cache third-party dependencies separately so source/UI edits rebuild quickly
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src \
     && echo "pub fn _dummy() {}" > src/lib.rs \
     && echo "fn main() {}" > src/main.rs \
     && cargo build --release --locked \
-    && rm -rf src target/release/deps/web_chat* target/release/web-chat*
+    && rm -rf src
 
-# Copy real application sources and compile only the app crate
+# Copy real application sources, invalidate only the app crate artifacts, and build
 COPY src ./src
 COPY index.html chat.html style.css client.js ./
-RUN cargo build --release --locked
+RUN rm -rf target/release/.fingerprint/web-chat* \
+           target/release/deps/web_chat* \
+           target/release/deps/libweb_chat* \
+           target/release/web-chat* \
+    && touch src/lib.rs src/main.rs \
+    && cargo build --release --locked
 
 # Runtime stage
 FROM debian:bookworm-slim
