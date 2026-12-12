@@ -99,7 +99,7 @@ impl BenchWs {
         self.buf.drain(..count).collect()
     }
 
-    async fn recv_text(&mut self) -> String {
+    async fn recv_chat_json(&mut self) -> serde_json::Value {
         loop {
             let header = self.read_exact(2).await;
             let opcode = header[0] & 0x0f;
@@ -113,7 +113,13 @@ impl BenchWs {
             }
             let payload = self.read_exact(len).await;
             if opcode == 0x01 {
-                return String::from_utf8(payload).unwrap();
+                if let Ok(text) = String::from_utf8(payload) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if val["type"] == "message" {
+                            return val;
+                        }
+                    }
+                }
             }
         }
     }
@@ -126,12 +132,9 @@ async fn run_scenario(clients: usize, messages_sent: usize, db_path: &str) {
 
     let db_url = format!("sqlite://{db_path}?mode=rwc");
     let db = init_db(&db_url).await.unwrap();
-    let (tx, _rx) = broadcast::channel(BROADCAST_CHANNEL_SIZE.max(messages_sent * 2));
-    let state = AppState {
-        tx,
-        db,
-        jwt_secret: BENCH_SECRET.to_string(),
-    };
+    let (tx, _rx) = broadcast::channel(BROADCAST_CHANNEL_SIZE.max((clients + messages_sent) * 2));
+    let mut state = AppState::new(tx, db, BENCH_SECRET.to_string());
+    state.ws_rate_limit = false; // Disable human typing throttle for raw load test
     let app = build_app(state, false);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -160,12 +163,10 @@ async fn run_scenario(clients: usize, messages_sent: usize, db_path: &str) {
             ready.wait().await;
             let mut local_lat = Vec::with_capacity(messages_sent);
             for _ in 0..messages_sent {
-                let raw = ws.recv_text().await;
+                let val = ws.recv_chat_json().await;
                 let now_us = origin.elapsed().as_micros() as u64;
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(sent_us) = val["ts_us"].as_u64() {
-                        local_lat.push(now_us.saturating_sub(sent_us));
-                    }
+                if let Some(sent_us) = val["ts_us"].as_u64() {
+                    local_lat.push(now_us.saturating_sub(sent_us));
                 }
             }
             latencies.lock().await.extend(local_lat);
@@ -176,8 +177,7 @@ async fn run_scenario(clients: usize, messages_sent: usize, db_path: &str) {
     let mut sender = BenchWs::connect(addr, &sender_token).await;
     ready.wait().await;
 
-    // Brief settle so all broadcast subscribers are registered inside Axum
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
 
     let start = Instant::now();
     for i in 0..messages_sent {

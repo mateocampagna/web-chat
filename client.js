@@ -1,4 +1,5 @@
 const path = window.location.pathname;
+const MAX_VISIBLE_MESSAGES = 500;
 
 // LOGICA PAGINA LOGIN
 if (path === "/" || path === "/index.html") {
@@ -7,15 +8,13 @@ if (path === "/" || path === "/index.html") {
     const nameInput = document.getElementById("name-input");
     const passwordInput = document.getElementById("password-input");
     const errorMsg = document.getElementById("error-msg");
-    
-    // Función ROBUSTA para mostrar errores en la UI
+
     const showError = (text) => {
         errorMsg.innerText = text;
-        errorMsg.style.display = "block"; // Forzamos a que se muestre, anulando el CSS inicial
-        
-        // Ocultar el error cuando el usuario vuelva a escribir
+        errorMsg.style.display = "block";
+
         const hideError = () => {
-            errorMsg.style.display = "none"; // Lo volvemos a ocultar
+            errorMsg.style.display = "none";
             nameInput.removeEventListener("input", hideError);
             passwordInput.removeEventListener("input", hideError);
         };
@@ -44,37 +43,33 @@ if (path === "/" || path === "/index.html") {
             try {
                 data = JSON.parse(textData);
             } catch (e) {
-                showError(`[FATAL] SERVER SAID: ${textData.substring(0, 30)}...`);
+                showError(`[FATAL] SERVER SAID: ${textData.substring(0, 40)}`);
                 return;
             }
 
             if (response.ok) {
-                // FIX 1: Si fue un Registro, NO redirigimos. Avisamos que fue exitoso.
                 if (endpoint === "/register") {
                     showError("[✓] REGISTERED SUCCESSFULLY. PLEASE LOGIN.");
-                    errorMsg.style.color = "#50fa7b"; // Color Verde
+                    errorMsg.style.color = "#50fa7b";
                     errorMsg.style.borderColor = "#50fa7b";
-                    passwordInput.value = ""; // Limpiamos la clave
-                    return; // ¡Cortamos la función acá!
+                    passwordInput.value = "";
+                    return;
                 }
 
-                // FIX 2: Si fue Login, guardamos Token y ahí sí redirigimos
                 const username_lower = username.toLowerCase();
                 sessionStorage.setItem("usuario_chat", username_lower);
-                
+
                 if (data.token) {
                     sessionStorage.setItem("jwt_token", data.token);
                 }
 
                 window.location.href = "/chat";
-            } 
-            else {
-                // Restauramos el color rojo por si venía de un registro exitoso previo
+            } else {
                 errorMsg.style.color = "#ff0000";
                 errorMsg.style.borderColor = "#ff0000";
-                
+
                 showError(`[ACCESS DENIED] ${data.message}`);
-                passwordInput.value = ""; // Limpiamos la clave
+                passwordInput.value = "";
                 passwordInput.focus();
             }
         } catch (error) {
@@ -82,7 +77,6 @@ if (path === "/" || path === "/index.html") {
         }
     }
 
-    // Encendido de botones
     if (btnLogin && btnRegister) {
         passwordInput.addEventListener("keypress", (e) => {
             if (e.key === "Enter") authenticate("/login");
@@ -93,9 +87,8 @@ if (path === "/" || path === "/index.html") {
     }
 }
 
-// LOGICA PAGINA CHAT 
+// LOGICA PAGINA CHAT
 if (path === "/chat") {
-    // verificamos si tiene nombre
     const nombreUsuario = sessionStorage.getItem("usuario_chat");
 
     if (!nombreUsuario) {
@@ -115,18 +108,61 @@ function iniciarChat(usuario) {
         return;
     }
 
-    // URL dinamica!!!
     const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(`${wsProtocol}//${window.location.host}/ws?token=${jwtToken}`);
+    const socket = new WebSocket(
+        `${wsProtocol}//${window.location.host}/ws?token=${encodeURIComponent(jwtToken)}`
+    );
 
     const msgInput = document.getElementById("msj");
     const btnEnviar = document.getElementById("btn-enviar");
     const chatList = document.getElementById("chat-messages");
+    const onlineUsersList = document.getElementById("online-users");
+    const onlineCount = document.getElementById("online-count");
+
+    const trimVisibleMessages = () => {
+        while (chatList.children.length > MAX_VISIBLE_MESSAGES) {
+            chatList.removeChild(chatList.firstChild);
+        }
+    };
+
+    const appendSystemMessage = (text) => {
+        const li = document.createElement("li");
+        li.className = "system-message";
+        li.textContent = `[SYSTEM] ${text}`;
+        chatList.appendChild(li);
+        trimVisibleMessages();
+        chatList.scrollTop = chatList.scrollHeight;
+    };
+
+    const renderOnlineUsers = (users) => {
+        if (!onlineUsersList) return;
+        onlineUsersList.innerHTML = "";
+
+        if (onlineCount) {
+            onlineCount.textContent = `ONLINE (${users.length})`;
+        }
+
+        users.forEach((name) => {
+            const li = document.createElement("li");
+            li.className = "online-user-card";
+
+            const nameSpan = document.createElement("span");
+            nameSpan.className = "online-user-name";
+            nameSpan.textContent = name;
+
+            const dotSpan = document.createElement("span");
+            dotSpan.className = "online-dot";
+            dotSpan.setAttribute("aria-hidden", "true");
+
+            li.appendChild(nameSpan);
+            li.appendChild(dotSpan);
+            onlineUsersList.appendChild(li);
+        });
+    };
 
     const enviarMensaje = () => {
         const txt = msgInput.value;
-        if (!txt) return;
-        // solo importa el msg, no el color o name
+        if (!txt.trim() || socket.readyState !== WebSocket.OPEN) return;
         socket.send(JSON.stringify({ msg: txt }));
         msgInput.value = "";
     };
@@ -141,28 +177,52 @@ function iniciarChat(usuario) {
     });
 
     socket.onmessage = (event) => {
-        const data = JSON.parse(event.data);
+        let data;
+        try {
+            data = JSON.parse(event.data);
+        } catch {
+            return;
+        }
+
+        if (data.type === "presence" && Array.isArray(data.users)) {
+            renderOnlineUsers(data.users);
+            return;
+        }
+
+        if (data.type === "system" && typeof data.msg === "string") {
+            appendSystemMessage(data.msg);
+            return;
+        }
+
+        if (typeof data.msg !== "string") return;
+
         const li = document.createElement("li");
-        const timeString = data.time || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const timeString =
+            data.time || new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
         if (data.name === usuario) {
             li.classList.add("own-message");
         }
 
         const messageContent = parseMarkdown(data.msg);
-        const safeName = escapeHtml(data.name);
-        const colorClass = /^user-color-[1-8]$/.test(data.color) ? data.color : 'user-color-1';
+        const safeName = escapeHtml(data.name || "unknown");
+        const colorClass = /^user-color-[1-8]$/.test(data.color) ? data.color : "user-color-1";
         li.innerHTML = `<span class="timestamp">[${escapeHtml(timeString)}]</span> <strong class="${colorClass}">${safeName}:</strong> <div class="md-content">${messageContent}</div>`;
         chatList.appendChild(li);
+        trimVisibleMessages();
         chatList.scrollTop = chatList.scrollHeight;
+    };
+
+    socket.onclose = () => {
+        appendSystemMessage("Connection closed. Refresh or log in again to reconnect.");
     };
 }
 
 let katexConfigured = false;
 
 function parseMarkdown(text) {
-    if (typeof marked !== 'undefined') {
-        if (typeof markedKatex !== 'undefined' && !katexConfigured) {
+    if (typeof marked !== "undefined") {
+        if (typeof markedKatex !== "undefined" && !katexConfigured) {
             marked.use(markedKatex({ throwOnError: false }));
             katexConfigured = true;
         }
@@ -172,15 +232,13 @@ function parseMarkdown(text) {
             gfm: true
         });
 
-        // sanitizar el HTML antes de usarlo
-        const clean = typeof DOMPurify !== 'undefined'
-            ? DOMPurify.sanitize(html)
-            : html; // fallback si por alguna razón no cargo
+        const clean =
+            typeof DOMPurify !== "undefined" ? DOMPurify.sanitize(html) : escapeHtml(text);
 
-        if (typeof hljs !== 'undefined') {
-            const div = document.createElement('div');
+        if (typeof hljs !== "undefined") {
+            const div = document.createElement("div");
             div.innerHTML = clean;
-            div.querySelectorAll('pre code').forEach((block) => {
+            div.querySelectorAll("pre code").forEach((block) => {
                 hljs.highlightElement(block);
             });
             return div.innerHTML;
@@ -190,14 +248,14 @@ function parseMarkdown(text) {
     }
 
     return escapeHtml(text)
-        .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-        .replace(/\*(.*?)\*/g, '<em>$1</em>')
-        .replace(/`(.*?)`/g, '<code>$1</code>')
-        .replace(/\n/g, '<br>');
+        .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
+        .replace(/\*(.*?)\*/g, "<em>$1</em>")
+        .replace(/`(.*?)`/g, "<code>$1</code>")
+        .replace(/\n/g, "<br>");
 }
 
 function escapeHtml(text) {
-    const div = document.createElement('div');
+    const div = document.createElement("div");
     div.textContent = text;
     return div.innerHTML;
 }

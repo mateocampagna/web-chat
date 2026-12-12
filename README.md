@@ -1,12 +1,15 @@
 # web-chat
 
 [![CI](https://github.com/mateocampagna/web-chat/actions/workflows/ci.yml/badge.svg)](https://github.com/mateocampagna/web-chat/actions/workflows/ci.yml)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-46E3B7?logo=render&logoColor=black)](https://web-chat-24yk.onrender.com/)
 ![Rust](https://img.shields.io/badge/Rust-2021-black?logo=rust)
 ![Axum](https://img.shields.io/badge/Axum-0.8-blue)
 ![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-A secure, low-latency real-time messaging web application built with **Rust (Axum + Tokio)**, **WebSockets**, **JWT + bcrypt authentication**, and **SQLite (WAL mode via SQLx)**, paired with a zero-build retro terminal frontend.
+A secure, low-latency real-time messaging web application built with **Rust (Axum + Tokio)**, **WebSockets**, **JWT + bcrypt authentication**, and **SQLite (WAL mode via SQLx)**, paired with a zero-build retro terminal UI featuring a live online-users sidebar.
+
+**Live Demo:** [https://web-chat-24yk.onrender.com/](https://web-chat-24yk.onrender.com/) *(Render free tier — initial wake-up may take ~30 s after inactivity).*
 
 ---
 
@@ -22,26 +25,30 @@ A secure, low-latency real-time messaging web application built with **Rust (Axu
 
 ```mermaid
 flowchart LR
-    Client["Browser Client<br/>(WS + Marked/KaTeX + DOMPurify)"]
-    Auth["/register & /login<br/>tower_governor (Rate Limit)<br/>bcrypt + JWT"]
-    WS["/ws?token=JWT<br/>Axum WebSocket Upgrade"]
-    Bus["tokio::sync::broadcast<br/>(One-to-Many Fan-Out)"]
-    DB[("SQLite (WAL Mode)<br/>Async Pool via SQLx")]
+    Client["Browser Client<br/>(WS + Online Sidebar + DOMPurify)"]
+    Auth["/register & /login<br/>SmartIpKeyExtractor Rate Limit<br/>spawn_blocking bcrypt + JWT"]
+    WS["/ws?token=JWT<br/>Axum WS + Per-Socket Token Bucket<br/>RAII Presence Tracking"]
+    Bus["tokio::sync::broadcast<br/>(Messages & Presence Fan-Out)"]
+    DB[("SQLite (WAL Mode)<br/>Show Last 500 / Retain Last 10,000")]
 
     Client -->|HTTP POST| Auth
     Auth -->|Verify / Hash| DB
     Auth -->|Signed JWT| Client
     Client <-->|Full-Duplex WS| WS
-    WS -->|Load Last 100 / Persist| DB
+    WS -->|Load 500 / Persist & Prune 10k| DB
     WS <-->|Broadcast Events| Bus
 ```
 
-### Security & Engineering Highlights
-- **Server-Side Trust Boundaries:** JWTs are verified *before* completing the WebSocket handshake (`/ws?token=...`). Usernames and deterministic user colors are derived exclusively server-side from verified claims, preventing client-side identity spoofing.
-- **Brute-Force Protection:** Per-IP token-bucket rate limiting via `tower_governor` on `/login` and `/register` (burst of 5 requests, then 1 per 30 s per IP), with background stale-entry pruning.
-- **Defense-in-Depth Against XSS:** The server only stores and relays raw text. Client-rendered Markdown, code blocks (Highlight.js), and math (KaTeX) are sanitized with **DOMPurify** before DOM insertion, and usernames/timestamps are HTML-escaped.
-- **Concurrent SQLite Persistence:** Async SQLx connection pool configured with `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, and `busy_timeout = 5000` for concurrent read/write performance; automatically replays the latest 100 messages on connect.
-- **Observability & Operations:** Structured logging via `tracing` (`RUST_LOG`), `/health` readiness endpoint, environment-driven `PORT` and `DATABASE_URL`, and a multi-stage non-root `Dockerfile`.
+### Features & Security Hardening
+- **Real-Time Presence Sidebar:** Reference-counted per-username connection tracking with a RAII `Drop` guard (`PresenceGuard`) broadcasts deduplicated online users across multi-tab sessions and cleans up immediately on disconnect.
+- **Server-Side Trust Boundaries:** JWTs are verified *before* upgrading `/ws?token=...`. Usernames, deterministic colors, and timestamps are enforced exclusively server-side from verified claims, blocking identity spoofing.
+- **Layered Rate Limiting & Anti-Abuse:**
+  - Proxy-aware per-IP rate limiting via `tower_governor` (`SmartIpKeyExtractor`, supporting `X-Forwarded-For` behind reverse proxies like Render) on `/login` and `/register`.
+  - Per-connection token-bucket rate limiter inside the WebSocket loop to stop authenticated message floods.
+  - Configurable `MAX_USERS` hard cap (default `1,000`) to protect demo database capacity.
+- **Async-Safe Auth & Constant-Time Login Mitigation:** CPU-intensive `bcrypt` hashing and verification run off the Tokio executor via `tokio::task::spawn_blocking`, with dummy-hash verification on unknown users to mitigate timing-based username enumeration.
+- **Bounded History & Rolling SQLite Retention:** Displays the latest **500 messages** (both on WebSocket connect and capped in the DOM), while SQLite (WAL mode via SQLx) retains a rolling window of the latest **10,000 messages** via indexed primary-key pruning.
+- **Defense-in-Depth Against XSS & Clickjacking:** Strict username allowlist (`a-z`, `0-9`, `_`, `-`), DOMPurify sanitization with fail-closed HTML escaping for Markdown/LaTeX/code blocks, and HTTP security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`).
 
 ---
 
@@ -53,9 +60,9 @@ End-to-end WebSocket fan-out benchmark (`examples/bench.rs`) running against the
 
 | Concurrency | Messages Sent | Total Deliveries | Fan-Out Throughput | p50 Latency | p95 Latency | p99 Latency |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10 clients | 100 | 1,000 | **120,879 msg/s** | 4.33 ms | 7.31 ms | 7.60 ms |
-| 50 clients | 100 | 5,000 | **442,918 msg/s** | 5.72 ms | 9.85 ms | 10.29 ms |
-| 100 clients | 100 | 10,000 | **449,354 msg/s** | 9.83 ms | 19.78 ms | 21.09 ms |
+| 10 clients | 100 | 1,000 | **99,505 msg/s** | 5.50 ms | 9.31 ms | 9.61 ms |
+| 50 clients | 100 | 5,000 | **404,267 msg/s** | 5.77 ms | 10.89 ms | 11.08 ms |
+| 100 clients | 100 | 10,000 | **501,440 msg/s** | 10.67 ms | 17.66 ms | 18.14 ms |
 
 Reproduce locally:
 
@@ -102,7 +109,7 @@ RUST_LOG=debug cargo run   # verbose diagnostics
 
 ## Testing & Quality Checks
 
-The integration test suite (`tests/integration.rs`) validates health checks, input validation, duplicate registration conflicts (`409`), bcrypt login (`200`/`401`), unauthorized WebSocket rejection (`401`), end-to-end server-side anti-spoofing over real RFC 6455 WebSockets, SQLite history replay, and `tower_governor` rate limiting (`429`).
+The integration test suite (`tests/integration.rs`) validates security headers, username/password validation, `MAX_USERS` registration cap (`503`), duplicate conflicts (`409`), bcrypt login (`200`/`401`), unauthorized WebSocket rejection (`401`), multi-tab online presence tracking & disconnect cleanup, server-side anti-spoofing over RFC 6455 WebSockets, 500-message history / 10,000-message rolling SQLite pruning, per-socket WebSocket rate limiting, and `X-Forwarded-For` proxy rate-limit isolation (`429`).
 
 ```bash
 cargo clippy --all-targets -- -D warnings
@@ -113,9 +120,9 @@ cargo test --all-targets
 
 ## Deployment
 
-The container reads `PORT`, `DATABASE_URL`, and `JWT_SECRET` from environment variables and exposes `GET /health` for liveness/readiness probes.
+The container reads `PORT`, `DATABASE_URL`, `JWT_SECRET`, and `MAX_USERS` from environment variables and exposes `GET /health` for liveness/readiness probes.
 
-- **Render / Railway:** Connect this repository, select the included `Dockerfile`, set `JWT_SECRET` as a secret env var, and mount a persistent disk at `/data` (default `DATABASE_URL=sqlite:///data/chat.db?mode=rwc`).
+- **Render / Railway:** Connect this repository, select the included `Dockerfile`, set `JWT_SECRET` as a secret env var, and set Health Check Path to `/health`.
 - **Fly.io:** Run `fly launch` (auto-detects `Dockerfile`), attach a volume mounted at `/data`, and set `fly secrets set JWT_SECRET=...`.
 
 ---
@@ -125,12 +132,12 @@ The container reads `PORT`, `DATABASE_URL`, and `JWT_SECRET` from environment va
 ```text
 .
 ├── src/
-│   ├── lib.rs             # Router composition, SQLite WAL init, rate-limit middleware
+│   ├── lib.rs             # Router, security headers, SQLite WAL init, SmartIp rate limiter
 │   ├── main.rs            # Binary entrypoint (env config & TCP listener)
-│   ├── state.rs           # Shared AppState (broadcast channel, DB pool, JWT secret)
-│   └── handlers.rs        # Auth endpoints, WebSocket loop, health check, static assets
+│   ├── state.rs           # Shared AppState (broadcast channel, DB pool, online presence map)
+│   └── handlers.rs        # Auth (spawn_blocking bcrypt), WS loop, presence guard, DB pruning
 ├── tests/
-│   └── integration.rs     # End-to-end HTTP, WebSocket, SQLite & rate-limit tests
+│   └── integration.rs     # 10 end-to-end HTTP, WebSocket, presence, pruning & security tests
 ├── examples/
 │   └── bench.rs           # Concurrent WebSocket fan-out + persistence benchmark
 ├── Dockerfile             # Multi-stage non-root container build

@@ -5,15 +5,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
+    extract::Request,
+    http::{header, HeaderValue},
+    middleware::{self, Next},
+    response::Response,
     routing::{any, get, post},
     Router,
 };
 use sqlx::{sqlite::SqlitePoolOptions, Pool, Sqlite};
-use tower_governor::{governor::GovernorConfigBuilder, GovernorLayer};
+use tower_governor::{
+    governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor, GovernorLayer,
+};
 
 use crate::state::AppState;
 
-pub const BROADCAST_CHANNEL_SIZE: usize = 256;
+pub const BROADCAST_CHANNEL_SIZE: usize = 512;
 
 /// Initializes the SQLite connection pool, enables WAL mode for concurrent reads/writes,
 /// and ensures required tables exist.
@@ -58,7 +64,23 @@ pub async fn init_db(database_url: &str) -> Result<Pool<Sqlite>, sqlx::Error> {
     Ok(db)
 }
 
-/// Builds the Axum router with all HTTP/WebSocket routes and optional per-IP rate limiting.
+async fn security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    res
+}
+
+/// Builds the Axum router with security headers, all HTTP/WebSocket routes,
+/// and optional proxy-aware per-IP rate limiting (`SmartIpKeyExtractor`).
 pub fn build_app(app_state: AppState, enable_rate_limit: bool) -> Router {
     let auth_routes = Router::new()
         .route("/register", post(handlers::register_handler))
@@ -67,6 +89,7 @@ pub fn build_app(app_state: AppState, enable_rate_limit: bool) -> Router {
     let auth_routes = if enable_rate_limit {
         let governor_conf = Arc::new(
             GovernorConfigBuilder::default()
+                .key_extractor(SmartIpKeyExtractor)
                 .per_second(30)
                 .burst_size(5)
                 .finish()
@@ -92,5 +115,6 @@ pub fn build_app(app_state: AppState, enable_rate_limit: bool) -> Router {
         .route("/client.js", get(handlers::js_handler))
         .route("/ws", any(handlers::ws_handler))
         .merge(auth_routes)
+        .layer(middleware::from_fn(security_headers))
         .with_state(app_state)
 }
